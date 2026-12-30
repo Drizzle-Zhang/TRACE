@@ -134,3 +134,154 @@ def test_minimal_inference_bank_requires_every_trained_pair_in_catalog(tmp_path)
 
     with pytest.raises(ValueError, match="module bank.*pair.*mismatch"):
         score_modules(config)
+
+
+@pytest.mark.parametrize("bad_size", [0, -1, True, 1.5, "2", None])
+def test_invalid_module_batch_size_is_rejected(tmp_path, bad_size):
+    config, *_ = _write_inference_bank(tmp_path)
+    config["module_data"]["batch_size"] = bad_size
+    with pytest.raises(ValueError, match=r"module_data\.batch_size"):
+        score_modules(config)
+
+
+@pytest.mark.parametrize("task", ["prevalent", "longitudinal"])
+def test_score_modules_streams_each_model_once_and_bounds_predictions(tmp_path, monkeypatch, task):
+    import weakref
+
+    from trace_agent.training.modules import score_bundle
+
+    config, _, _, features, models = _write_inference_bank(tmp_path, task=task)
+    expected = score_module_features(features, models, task=task)
+    config["module_data"]["batch_size"] = 37
+    loaded = []
+    calls = []
+    predict = ModuleModel.predict
+
+    def load(*args, **kwargs):
+        assert all(ref() is None for ref in loaded), "previous estimator is still resident"
+        artifact = load_trace_artifact(*args, **kwargs)
+        loaded.append(weakref.ref(artifact.model))
+        return artifact
+
+    def track(model, matrix):
+        calls.append(len(matrix))
+        return predict(model, matrix)
+
+    monkeypatch.setattr(score_bundle, "load_trace_artifact", load)
+    monkeypatch.setattr(ModuleModel, "predict", track)
+    score_modules(config)
+    assert len(loaded) == len(models)
+    assert max(calls) <= 37 and sum(calls) == expected.pred_mask.sum()
+    actual = load_module_score_bundle(tmp_path / "prepared", prefix="cohort", task=task)
+    for field in ("participant_ids", "scores", "pred_mask", "availability"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+
+
+def test_corrupt_last_model_preserves_prior_scores_even_for_missing_inputs(tmp_path):
+    config, path, manifest, *_ = _write_inference_bank(tmp_path)
+    config["module_data"]["batch_size"] = 32
+    score_modules(config)
+    previous = {p.name: p.read_bytes() for p in (tmp_path / "prepared").iterdir()}
+    table = tmp_path / "features.csv"
+    rows = table.read_text().splitlines()
+    table.write_text(rows[0] + "\n" + "".join(row.rsplit(",", 1)[0] + ",\n" for row in rows[1:]))
+    (path.parent / manifest["pairs"][-1]["artifact"]["file"]).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="artifact hash mismatch"):
+        score_modules(config)
+    assert previous == {p.name: p.read_bytes() for p in (tmp_path / "prepared").iterdir()}
+
+
+def test_scoring_in_batches_preserves_missing_values_and_file_order(tmp_path):
+    config, _, _, _, _ = _write_inference_bank(tmp_path)
+    table = tmp_path / "features.csv"
+    rows = table.read_text().splitlines()
+    rows[1] = "1000,,,"
+    rows[5] = "1004,0.1,,0.5"
+    rows[-1] = "1179,0.6,0.1,"
+    table.write_text("\n".join([rows[0], *reversed(rows[1:])]) + "\n")
+    bundle = tmp_path / "prepared"
+    score_modules(config)
+    expected = {p.name: p.read_bytes() for p in bundle.iterdir()}
+    config["module_data"]["batch_size"] = 11
+    score_modules(config)
+    assert expected == {p.name: p.read_bytes() for p in bundle.iterdir()}
+
+
+def test_small_batch_profile_changes_only_batch_size():
+    from pathlib import Path
+
+    from trace_agent.runtime.config import load_config
+
+    configs = Path(__file__).resolve().parents[2] / "configs"
+    path = configs / "trained_models/survival-balanced.yaml"
+    baseline = load_config(path)
+    small = load_config(path, profile_path=configs / "profiles/low-memory.yaml")
+    baseline.pop("_meta")
+    small.pop("_meta")
+    baseline["module_data"]["batch_size"] = 128
+    assert small == baseline
+
+
+@pytest.mark.parametrize("task", ["prevalent", "longitudinal"])
+def test_inference_uses_independent_prediction_batches(tmp_path, monkeypatch, task):
+    config, _, _, features, models = _write_inference_bank(tmp_path, task=task)
+    baseline = score_module_features(features, models, task=task)
+    config["module_data"].update(batch_size=11, prediction_batch_size=53)
+    calls = []
+    predict = ModuleModel.predict
+
+    def track(model, matrix):
+        calls.append(len(matrix))
+        return predict(model, matrix)
+
+    monkeypatch.setattr(ModuleModel, "predict", track)
+    score_modules(config)
+    assert max(calls) == 53
+    actual = load_module_score_bundle(tmp_path / "prepared", prefix="cohort", task=task)
+    for field in ("scores", "pred_mask", "availability"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(baseline, field))
+
+
+@pytest.mark.parametrize("task", ["prevalent", "longitudinal"])
+def test_inference_streams_scores_without_mapping_an_extra_array(tmp_path, monkeypatch, task):
+    from pathlib import Path
+
+    config, _, _, _, _ = _write_inference_bank(tmp_path, task=task)
+    config["module_data"].update(batch_size=11, prediction_batch_size=256)
+    writes = []
+    initialize = np.memmap.__new__
+
+    def track(cls, filename, *args, **kwargs):
+        if kwargs.get("mode") in {"w+", "r+"}:
+            writes.append(Path(filename).name)
+        return initialize(cls, filename, *args, **kwargs)
+
+    monkeypatch.setattr(np.memmap, "__new__", staticmethod(track))
+    score_modules(config)
+    assert sorted(writes) == ["features-0", "scores"]
+    assert not list((tmp_path / "prepared").glob(".scoring-*"))
+    actual = load_module_score_bundle(tmp_path / "prepared", prefix="cohort", task=task)
+    assert actual.scores.flags.c_contiguous and actual.pred_mask.flags.c_contiguous
+    np.testing.assert_array_equal(actual.pred_mask, np.isfinite(actual.scores))
+
+
+def test_streamed_validation_failure_keeps_existing_bundle(tmp_path, monkeypatch):
+    from trace_agent.training.modules import score_bundle
+
+    config, *_ = _write_inference_bank(tmp_path)
+    config["module_data"]["batch_size"] = 13
+    score_modules(config)
+    directory = tmp_path / "prepared"
+    original = {p.name: p.read_bytes() for p in directory.iterdir()}
+    original_pair = score_bundle._score_pair
+
+    def corrupt(*args, **kwargs):
+        original_pair(*args, **kwargs)
+        scores = args[6]
+        scores[-1] = np.inf
+
+    monkeypatch.setattr(score_bundle, "_score_pair", corrupt)
+    monkeypatch.setattr(score_bundle, "_SCORE_BLOCK_BYTES", 64, raising=False)
+    with pytest.raises(ValueError, match="infinite"):
+        score_modules(config)
+    assert original == {p.name: p.read_bytes() for p in directory.iterdir()}

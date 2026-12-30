@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,9 +10,44 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from trace_agent.data.split_table import id_column_from_config, normalize_eids, read_eid_table
+from trace_agent.data.split_table import (
+    id_column_from_config,
+    iter_eid_batches,
+    normalize_eids,
+    read_eid_table,
+)
 from trace_agent.runtime.config import load_config
 from trace_agent.runtime.provenance import file_provenance
+
+DEFAULT_BATCH_SIZE = 1024
+DEFAULT_PREDICTION_BATCH_SIZE = 4096
+
+
+def _module_batch_sizes(config: Mapping[str, Any]) -> tuple[int, int]:
+    settings = config.get("module_data", {})
+    if not isinstance(settings, Mapping):
+        raise TypeError("config.module_data must be a mapping")
+
+    def read_size(key: str, default: int) -> int:
+        size = settings.get(key, default)
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise ValueError(f"module_data.{key} must be a positive integer")
+        return size
+
+    input_size = read_size("batch_size", DEFAULT_BATCH_SIZE)
+    # Existing profiles set a single batch size for both input and prediction.
+    prediction_default = input_size if "batch_size" in settings else DEFAULT_PREDICTION_BATCH_SIZE
+    return input_size, read_size("prediction_batch_size", prediction_default)
+
+
+def module_batch_size(config: Mapping[str, Any]) -> int:
+    """Limit rows per input batch."""
+    return _module_batch_sizes(config)[0]
+
+
+def module_prediction_batch_size(config: Mapping[str, Any]) -> int:
+    """Limit rows per module prediction batch."""
+    return _module_batch_sizes(config)[1]
 
 
 @dataclass(frozen=True)
@@ -160,6 +195,28 @@ def load_catalog(path: str | Path) -> ModuleCatalog:
     )
 
 
+class FeatureMatrices(Mapping[tuple[str, str], np.ndarray]):
+    """Assemble only the requested participant rows from shared feature columns."""
+
+    def __init__(self, columns: dict[tuple[str, str], tuple[np.ndarray, ...]]) -> None:
+        self._columns = columns
+
+    def __len__(self) -> int:
+        return len(self._columns)
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(self._columns)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._columns
+
+    def __getitem__(self, key: tuple[str, str]) -> np.ndarray:
+        return self.rows(key, slice(None))
+
+    def rows(self, key: tuple[str, str], rows: slice | np.ndarray) -> np.ndarray:
+        return np.column_stack([column[rows] for column in self._columns[key]])
+
+
 @dataclass(frozen=True)
 class ModuleFeatures:
     catalog: ModuleCatalog
@@ -169,43 +226,76 @@ class ModuleFeatures:
     availability: np.ndarray
     provenance: Mapping[str, Any]
 
+    def matrix_rows(self, key: tuple[str, str], rows: slice | np.ndarray) -> np.ndarray:
+        if isinstance(self.matrices, FeatureMatrices):
+            return self.matrices.rows(key, rows)
+        return self.matrices[key][rows]
 
-def load_module_features(catalog: ModuleCatalog) -> ModuleFeatures:
-    """Align unique feature participant IDs; availability uses features only."""
+
+def _aligned_columns(
+    table: FeatureTableSpec,
+    ids: pd.Index,
+    names: list[str],
+    batch_size: int,
+    storage: Path | None,
+) -> dict[str, np.ndarray]:
+    # Each table stores each selected column just once, even when shared by many endpoints.
+    shape = (len(names), len(ids))
+    values: np.ndarray
+    if storage is not None and names:
+        values = np.memmap(storage, dtype=float, mode="w+", shape=shape)
+    else:
+        values = np.empty(shape, dtype=float)
+    seen = np.zeros(len(ids), dtype=bool)
+    extras: set[str] = set()
+    for frame in iter_eid_batches(
+        table.path, eid_column=table.eid_column, batch_size=batch_size, numeric_columns=names
+    ):
+        if table.eid_column not in frame:
+            raise ValueError(f"feature table {table.id!r} missing participant ID column {table.eid_column!r}")
+        table_ids = normalize_eids(frame[table.eid_column].to_numpy(), label=table.id)
+        positions = ids.get_indexer(table_ids)
+        matched = positions >= 0
+        rows = positions[matched]
+        unknown = set(table_ids[~matched])
+        if not pd.Index(table_ids).is_unique or seen[rows].any() or extras.intersection(unknown):
+            raise ValueError(f"duplicate feature participant ID: {table.id}")
+        extras.update(unknown)
+        seen[rows] = True
+        missing = sorted(set(names).difference(frame.columns))
+        if missing:
+            raise ValueError(f"selected feature columns missing for {table.id}: {missing}")
+        if names:
+            block = frame.loc[:, names].apply(pd.to_numeric, errors="raise").to_numpy(dtype=float)
+            if np.isinf(block).any():
+                raise ValueError(f"selected features contain infinity: {table.id}")
+            values[:, rows] = block[matched].T
+    if extras or not seen.all():
+        raise ValueError(
+            f"feature participant ID mismatch: {table.id}; missing {int((~seen).sum())}, "
+            f"extra {len(extras)}; each feature table must contain every participant exactly once"
+        )
+    return {name: values[index] for index, name in enumerate(names)}
+
+
+def load_module_features(
+    catalog: ModuleCatalog, *, batch_size: int = DEFAULT_BATCH_SIZE, scratch: Path | None = None
+) -> ModuleFeatures:
+    """Align IDs and keep selected columns shared across all module models."""
     participants = read_eid_table(catalog.participants_path, eid_column=catalog.eid_column)
     if catalog.eid_column not in participants:
         raise ValueError(f"participants missing participant ID column {catalog.eid_column!r}")
     ids = normalize_eids(participants[catalog.eid_column].to_numpy(), label="participants")
     if ids.size == 0 or np.unique(ids).size != ids.size:
         raise ValueError("participants must contain unique non-empty participant IDs")
-    frames: dict[str, pd.DataFrame] = {}
     sources = {
         "catalog": file_provenance(catalog.path),
         "participants": file_provenance(catalog.participants_path),
     }
-    for table in catalog.feature_tables:
-        frame = read_eid_table(table.path, eid_column=table.eid_column)
-        if table.eid_column not in frame:
-            raise ValueError(f"feature table {table.id!r} missing participant ID column {table.eid_column!r}")
-        table_ids = normalize_eids(frame[table.eid_column].to_numpy(), label=table.id)
-        table_index = pd.Index(table_ids)
-        if not table_index.is_unique:
-            raise ValueError(f"duplicate feature participant ID: {table.id}")
-        row_order = table_index.get_indexer(ids)
-        missing_count = int(np.count_nonzero(row_order < 0))
-        extra_count = int(table_ids.size - ids.size + missing_count)
-        if missing_count or extra_count:
-            raise ValueError(
-                f"feature participant ID mismatch: {table.id}; missing {missing_count}, extra {extra_count}; "
-                "each feature table must contain every participant exactly once"
-            )
-        frames[table.id] = frame if np.array_equal(ids, table_ids) else frame.iloc[row_order]
-        sources[f"table:{table.id}"] = file_provenance(table.path)
     lookup = {item.name: item.feature_table for item in catalog.modules}
-    matrices: dict[tuple[str, str], np.ndarray] = {}
     names_by_pair: dict[tuple[str, str], tuple[str, ...]] = {}
-    available = np.zeros((ids.size, len(catalog.modules)), dtype=bool)
-    module_index = {item.name: index for index, item in enumerate(catalog.modules)}
+    table_columns: dict[str, dict[str, None]] = {item.id: {} for item in catalog.feature_tables}
+    module_columns: dict[str, set[str]] = {item.name: set() for item in catalog.modules}
     for pair in catalog.pairs:
         # Feature codes are column identities, including numeric text and NA-like names.
         selected = pd.read_csv(
@@ -222,16 +312,23 @@ def load_module_features(catalog: ModuleCatalog) -> ModuleFeatures:
         _require_unique(names, "feature")
         if not names:
             raise ValueError("feature list must not be empty")
-        frame = frames[lookup[pair.module]]
-        missing = sorted(set(names).difference(frame.columns))
-        if missing:
-            raise ValueError(f"selected feature columns missing for {pair.module}/{pair.endpoint}: {missing}")
-        matrix = frame.loc[:, list(names)].apply(pd.to_numeric, errors="raise").to_numpy(dtype=float)
-        if np.isinf(matrix).any():
-            raise ValueError(f"selected features contain infinity: {pair.module}/{pair.endpoint}")
-        key = (pair.module, pair.endpoint)
-        matrices[key] = matrix
-        names_by_pair[key] = names
-        available[:, module_index[pair.module]] |= np.isfinite(matrix).any(axis=1)
+        names_by_pair[pair.module, pair.endpoint] = names
+        table_columns[lookup[pair.module]].update(dict.fromkeys(names))
+        module_columns[pair.module].update(names)
         sources[f"features:{pair.module}:{pair.endpoint}"] = file_provenance(pair.features_path)
+
+    columns = {}
+    index = pd.Index(ids)
+    for position, table in enumerate(catalog.feature_tables):
+        storage = scratch / f"features-{position}" if scratch is not None and ids.size > batch_size else None
+        columns[table.id] = _aligned_columns(table, index, list(table_columns[table.id]), batch_size, storage)
+        sources[f"table:{table.id}"] = file_provenance(table.path)
+
+    available = np.zeros((ids.size, len(catalog.modules)), dtype=bool)
+    for m, module in enumerate(catalog.modules):
+        for name in module_columns[module.name]:
+            available[:, m] |= np.isfinite(columns[module.feature_table][name])
+    matrices = FeatureMatrices(
+        {key: tuple(columns[lookup[key[0]]][name] for name in names) for key, names in names_by_pair.items()}
+    )
     return ModuleFeatures(catalog, ids, matrices, names_by_pair, available, sources)

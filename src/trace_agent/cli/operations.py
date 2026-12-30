@@ -17,7 +17,8 @@ from trace_agent.cli.longitudinal_evaluation import evaluate_horizon_predictions
 from trace_agent.contracts.scores import ModuleScoreBatch
 from trace_agent.contracts.task import SplitRole, TaskType
 from trace_agent.data.arrays import (
-    load_module_score_bundle,
+    ScoreWindows,
+    open_score_bundle,
     select_participant,
 )
 from trace_agent.data.split_table import canonical_eids_equal
@@ -53,14 +54,15 @@ def _output_directory(config: Mapping[str, Any]) -> Path:
     return path
 
 
-def _load_batch(config: Mapping[str, Any]) -> ModuleScoreBatch:
+def _load_batch(config: Mapping[str, Any], *, windowed: bool = False) -> ModuleScoreBatch | ScoreWindows:
     data = _mapping(config, "data")
     input_dir = data.get("input_dir")
     prefix = data.get("prefix")
     if not input_dir or not prefix:
         raise ValueError("data.input_dir and data.prefix are required")
-    batch = load_module_score_bundle(
+    batch = open_score_bundle(
         input_dir,
+        windowed=windowed,
         prefix=str(prefix),
         task=TaskType.parse(config.get("task", "prevalent")),
         allow_legacy_pickle_names=bool(data.get("allow_legacy_pickle_names", False)),
@@ -70,7 +72,7 @@ def _load_batch(config: Mapping[str, Any]) -> ModuleScoreBatch:
     return batch
 
 
-def _initial_masks(config: Mapping[str, Any], batch: ModuleScoreBatch) -> np.ndarray:
+def _initial_masks(config: Mapping[str, Any], batch: ModuleScoreBatch | ScoreWindows) -> np.ndarray:
     planner = _mapping(config, "planner")
     configured_mask = planner.get("initial_mask_path")
     if configured_mask:
@@ -137,7 +139,7 @@ def prepare_data(config: Mapping[str, Any]) -> Path:
 
 
 def run_inference(config: Mapping[str, Any]) -> InferenceSummary:
-    batch = _load_batch(config)
+    batch = _load_batch(config, windowed=True)
     selection = select_endpoints(config, batch.endpoints)
     initial_masks = _initial_masks(config, batch)
     agent = build_trace_agent(config, batch=batch, output_selection=selection)

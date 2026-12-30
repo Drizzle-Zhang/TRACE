@@ -43,11 +43,20 @@ class ModuleScoreBatch:
             raise ValueError(f"pred_mask shape must be {expected}, got {pred_mask.shape}")
         if availability.shape != expected[:2]:
             raise ValueError(f"availability shape must be {expected[:2]}, got {availability.shape}")
-        if np.any(pred_mask & ~availability[:, :, None]):
-            raise ValueError("pred_mask cannot mark an unavailable module as valid")
-        if np.any(~pred_mask & ~np.isnan(scores)):
+        # Bound boolean temporaries even when the score bundle is memory mapped.
+        rows_per_block = max(1, (1024 * 1024) // max(1, len(modules) * len(endpoints)))
+        bad_masked = bad_valid = False
+        for start in range(0, participant_ids.size, rows_per_block):
+            rows = slice(start, start + rows_per_block)
+            mask = pred_mask[rows]
+            if np.any(mask & ~availability[rows, :, None]):
+                raise ValueError("pred_mask cannot mark an unavailable module as valid")
+            # Preserve the original error priority across blocks.
+            bad_masked = bad_masked or bool(np.any(~mask & ~np.isnan(scores[rows])))
+            bad_valid = bad_valid or bool(np.any(mask & ~np.isfinite(scores[rows])))
+        if bad_masked:
             raise ValueError("masked-out scores must be NaN")
-        if np.any(pred_mask & ~np.isfinite(scores)):
+        if bad_valid:
             raise ValueError("valid module scores must be finite")
         object.__setattr__(self, "participant_ids", participant_ids)
         object.__setattr__(self, "modules", modules)

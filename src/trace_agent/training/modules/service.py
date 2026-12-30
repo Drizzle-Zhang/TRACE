@@ -6,13 +6,21 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
 
 from trace_agent import __version__
+from trace_agent.contracts.scores import ModuleScoreBatch
 from trace_agent.contracts.task import TaskType
-from trace_agent.data.module_features import ModuleFeatures, load_catalog, load_module_features
+from trace_agent.data.module_features import (
+    ModuleFeatures,
+    load_catalog,
+    load_module_features,
+    module_batch_size,
+    module_prediction_batch_size,
+)
 from trace_agent.data.module_outcomes import load_module_outcomes, write_target_arrays
 from trace_agent.data.split_table import DatasetSplits, SplitColumns, id_column_from_config, load_split_table
 from trace_agent.data.training_contracts import target_row_fingerprints
@@ -24,12 +32,14 @@ from trace_agent.training.manifests import array_sha256, write_training_manifest
 from trace_agent.training.modules.crossfit import crossfit_pair
 from trace_agent.training.modules.folds import build_outer_folds
 from trace_agent.training.modules.score_bundle import (
+    ScoredModules,
     apply_train_oof,
     checked_file,
-    load_module_bank,
     load_oof_cache,
     local_record,
+    open_module_bank,
     pair_filename,
+    predict_module_scores,
     score_module_features,
     validate_oof_identity,
     write_oof_cache,
@@ -45,12 +55,16 @@ def section(config: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     return value
 
 
-def module_context(config: Mapping[str, Any]) -> tuple[ModuleFeatures, Path, str, TaskType]:
+def module_context(
+    config: Mapping[str, Any], *, scratch: Path | None = None
+) -> tuple[ModuleFeatures, Path, str, TaskType]:
     module_data = section(config, "module_data")
     data = section(config, "data")
     if not module_data.get("catalog_path") or not data.get("input_dir") or not data.get("prefix"):
         raise ValueError("module_data.catalog_path and data.input_dir/prefix are required")
-    features = load_module_features(load_catalog(str(module_data["catalog_path"])))
+    features = load_module_features(
+        load_catalog(str(module_data["catalog_path"])), batch_size=module_batch_size(config), scratch=scratch
+    )
     return (
         features,
         Path(str(data["input_dir"])).expanduser().resolve(),
@@ -207,7 +221,7 @@ def train_modules(config: Mapping[str, Any]) -> Path:
             module=pair.module,
             endpoint=pair.endpoint,
             feature_names=features.feature_names[key],
-            matrix=features.matrices[key][rows],
+            matrix=features.matrix_rows(key, rows),
             labels=targets.labels[rows, d],
             label_mask=targets.label_mask[rows, d],
             signed_time=None if targets.signed_time is None else targets.signed_time[rows, d],
@@ -216,7 +230,7 @@ def train_modules(config: Mapping[str, Any]) -> Path:
             settings=settings,
         )
         if result.status == "trained":
-            expected = np.isfinite(features.matrices[key][rows]).any(axis=1)
+            expected = np.isfinite(features.matrix_rows(key, rows)).any(axis=1)
             if not np.array_equal(result.oof_mask, expected):
                 raise ValueError(f"OOF prediction coverage mismatch for {pair.module}/{pair.endpoint}")
         scores[:, m, d] = result.oof_scores
@@ -293,15 +307,29 @@ def train_modules(config: Mapping[str, Any]) -> Path:
 
 def score_modules(config: Mapping[str, Any]) -> Path:
     """Score without labels; use the exact train OOF cache in training mode."""
-    features, root, prefix, task = module_context(config)
     mode = section(config, "module_data").get("score_mode")
     if mode not in {"training", "inference"}:
         raise ValueError("module_data.score_mode must be training or inference")
+    batch_size = module_batch_size(config)
+    if mode == "inference":
+        directory = section(config, "data").get("input_dir")
+        if not directory:
+            raise ValueError("data.input_dir is required")
+        output = Path(directory).expanduser().resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=output, prefix=".scoring-") as temporary:
+            return _score_modules(config, mode, batch_size, Path(temporary))
+    return _score_modules(config, mode, batch_size, None)
+
+
+def _score_modules(config: Mapping[str, Any], mode: str, batch_size: int, scratch: Path | None) -> Path:
+    features, root, prefix, task = module_context(config, scratch=scratch)
     artifacts = section(config, "artifacts")
     if not artifacts.get("module_model_dir"):
         raise ValueError("artifacts.module_model_dir is required")
     bank = Path(str(artifacts["module_model_dir"])).expanduser().resolve()
-    manifest, models = load_module_bank(bank, task=task)
+    models = open_module_bank(bank, task=task)
+    manifest = models.manifest
     if manifest["modules"] != [item.name for item in features.catalog.modules]:
         raise ValueError("module bank module axis mismatch")
     if manifest["endpoints"] != [item.name for item in features.catalog.endpoints]:
@@ -320,11 +348,9 @@ def score_modules(config: Mapping[str, Any]) -> Path:
             declared = records[key].get("selected_features")
             if declared is not None and tuple(declared) != features.feature_names[key]:
                 raise ValueError("module bank selected feature mismatch")
-        for key, model in models.items():
-            if model.feature_names != features.feature_names[key]:
-                raise ValueError("module bank selected feature mismatch")
     else:
         raise ValueError("module bank selected feature records are required for training")
+    batch: ModuleScoreBatch | ScoredModules
     oof_identity: dict[str, Any] = {}
     if mode == "training":
         splits = module_splits(config, features.participant_ids)
@@ -341,11 +367,13 @@ def score_modules(config: Mapping[str, Any]) -> Path:
             raise ValueError("OOF fold fingerprint mismatch")
         for key in models:
             m, d = manifest["modules"].index(key[0]), manifest["endpoints"].index(key[1])
-            expected = np.isfinite(features.matrices[key][rows]).any(axis=1)
+            expected = np.isfinite(features.matrix_rows(key, rows)).any(axis=1)
             if not np.array_equal(cache["pred_mask"][:, m, d], expected):
                 raise ValueError(f"OOF prediction coverage mismatch for {key[0]}/{key[1]}")
         other_rows = np.concatenate([splits.indices("validation"), splits.indices("test")])
-        batch = score_module_features(features, models, task=task, predict_rows=other_rows)
+        batch = score_module_features(
+            features, models, task=task, predict_rows=other_rows, batch_size=batch_size
+        )
         batch = apply_train_oof(batch, cache, rows)
         oof_identity = {
             "split_sha256": splits.canonical_sha256,
@@ -358,7 +386,13 @@ def score_modules(config: Mapping[str, Any]) -> Path:
         if "train_target_fingerprints" in manifest:
             oof_identity["train_target_fingerprints"] = manifest["train_target_fingerprints"]
     else:
-        batch = score_module_features(features, models, task=task)
+        batch = predict_module_scores(
+            features,
+            models,
+            task=task,
+            batch_size=module_prediction_batch_size(config),
+            scratch=scratch if features.participant_ids.size > batch_size else None,
+        )
     return write_score_bundle(
         root,
         prefix=prefix,

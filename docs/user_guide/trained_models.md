@@ -63,6 +63,19 @@ Follow the [environment installation guide](getting_started.md#2-install-the-run
 
 These commands execute `score-modules` followed by `infer`. They write intermediate module scores to `data/scores/<task>/<priority>/` and final outputs to `data/predictions/<task>/<priority>/`. Repeating a command replaces the files at those locations; copy results you want to keep before using the same configuration for another cohort.
 
+## Reduce memory use
+
+TRACE loads one module model at a time. By default, it reads CSV or TSV inputs in batches of 1,024 participants and scores up to 4,096 participants per model call. To reduce both batch sizes to 128, add [the low-memory profile](../../configs/profiles/low-memory.yaml) to both commands. If the module tables are ready, run only the second command.
+
+```bash
+trace prepare-inputs --config configs/trained_models/survival-balanced.yaml --profile configs/profiles/low-memory.yaml --input-table /path/to/cohort.csv
+trace run --config configs/trained_models/survival-balanced.yaml --profile configs/profiles/low-memory.yaml
+```
+
+The profile works with either task and all three priorities. To customize it, set `module_data.batch_size` for both stages or set `module_data.prediction_batch_size` to override the prediction size alone. Both values must be positive integers. Smaller batches can take longer.
+
+If the cohort exceeds the input batch size, allow extra disk space under `data/scores/` for temporary feature and score files. Parquet tables are read or written in full.
+
 ## Read the predictions
 
 Open the generated CSVs in `data/predictions/<task>/<priority>/` directly in a spreadsheet application or text editor. For the balanced configurations:

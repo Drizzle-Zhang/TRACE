@@ -142,3 +142,22 @@ def test_scoring_rejects_mis_keyed_model_identity(tmp_path):
     model = ModuleModel("prevalent", "OTHER", "D1", ("b", "a"), ColumnEstimator())
     with pytest.raises(ValueError, match="identity"):
         score_module_features(features, {("M1", "D1"): model}, task="prevalent")
+
+
+def test_fortran_order_batch_publishes_participant_major_files(tmp_path):
+    from dataclasses import replace
+
+    from trace_agent.training.modules.score_bundle import write_score_bundle
+
+    _, batch = make_batch(tmp_path)
+    ordered = replace(
+        batch,
+        scores=np.asfortranarray(batch.scores),
+        pred_mask=np.asfortranarray(batch.pred_mask),
+        availability=np.asfortranarray(batch.availability),
+    )
+    write_score_bundle(tmp_path, prefix="reference", batch=batch, provenance={})
+    write_score_bundle(tmp_path, prefix="test", batch=ordered, provenance={})
+    for suffix in ("oof_probs", "pred_mask", "avail"):
+        actual = tmp_path / f"test_{suffix}.npy"
+        assert actual.read_bytes() == (tmp_path / f"reference_{suffix}.npy").read_bytes()

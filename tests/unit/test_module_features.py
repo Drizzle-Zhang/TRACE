@@ -10,6 +10,33 @@ import yaml
 from tests.module_fixtures import write_module_inputs
 
 
+@pytest.mark.parametrize(
+    ("settings", "input_size", "prediction_size"),
+    [
+        ({}, 1024, 4096),
+        ({"batch_size": 128}, 128, 128),
+        ({"prediction_batch_size": 64}, 1024, 64),
+        ({"batch_size": 128, "prediction_batch_size": 2048}, 128, 2048),
+    ],
+)
+def test_module_batch_sizes(settings, input_size, prediction_size):
+    from trace_agent.data import module_features
+
+    config = {"module_data": settings}
+    assert module_features.module_batch_size(config) == input_size
+    assert module_features.module_prediction_batch_size(config) == prediction_size
+
+
+@pytest.mark.parametrize("key", ["batch_size", "prediction_batch_size"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "128", None])
+def test_module_batch_sizes_require_positive_integers(key, value):
+    from trace_agent.data import module_features
+
+    config = {"module_data": {"batch_size": 128, "prediction_batch_size": 256, key: value}}
+    with pytest.raises(ValueError, match=rf"module_data\.{key} must be a positive integer"):
+        module_features.module_prediction_batch_size(config)
+
+
 def test_features_preserve_selected_order_and_missing_rows(tmp_path):
     from trace_agent.data.module_features import load_catalog, load_module_features
 
@@ -157,3 +184,34 @@ def test_omitted_pairs_keep_named_axes_and_module_unavailability(tmp_path):
     assert features.availability.shape == (180, 2)
     assert not features.availability[:, 1].any()
     assert set(features.matrices) == {("M1", "D1")}
+
+
+def test_selected_matrices_are_released_and_rows_align_across_batches(tmp_path):
+    import weakref
+
+    from trace_agent.data.module_features import load_catalog, load_module_features
+
+    catalog = load_catalog(write_module_inputs(tmp_path))
+    frame = pd.read_csv(tmp_path / "features.csv")
+    frame.loc[45, ["a", "b"]] = np.nan
+    frame.iloc[::-1].to_csv(tmp_path / "features.csv", index=False)
+    features = load_module_features(catalog, batch_size=23)
+    key = ("M1", "D1")
+    matrix = features.matrices[key]
+    np.testing.assert_allclose(matrix, frame[["b", "a"]], equal_nan=True)
+    assert not features.availability[45, 0]
+    ref = weakref.ref(matrix)
+    del matrix
+    assert ref() is None
+    np.testing.assert_allclose(features.matrices[key], frame[["b", "a"]], equal_nan=True)
+
+
+def test_feature_id_uniqueness_is_checked_across_batches(tmp_path):
+    from trace_agent.data.module_features import load_catalog, load_module_features
+
+    catalog = load_catalog(write_module_inputs(tmp_path))
+    frame = pd.read_csv(tmp_path / "features.csv")
+    frame.loc[179, "eid"] = frame.loc[0, "eid"]
+    frame.to_csv(tmp_path / "features.csv", index=False)
+    with pytest.raises(ValueError, match="duplicate feature participant ID"):
+        load_module_features(catalog, batch_size=7)

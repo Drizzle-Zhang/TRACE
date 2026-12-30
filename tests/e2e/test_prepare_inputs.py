@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -173,3 +174,90 @@ def test_prepare_inputs_help_uses_neutral_identifier_option(capsys) -> None:
     assert "--id-column" in output
     assert "participant_id" in output
     assert "--eid-column" not in output
+
+
+@pytest.mark.parametrize("separator,suffix", [(",", ".csv"), ("\t", ".tsv")])
+def test_prepare_inputs_streams_batches_in_participant_order(
+    tmp_path: Path, monkeypatch, capsys, separator, suffix
+) -> None:
+    config = _config(tmp_path)
+    config.write_text("module_data:\n  catalog_path: catalog.yaml\n  batch_size: 2\n", encoding="utf-8")
+    source = tmp_path / f"cohort{suffix}"
+    source.write_text(
+        "eid,age,sex,unused\n001,58,0,x\nNA,62,,y\n1,54,1,z\n".replace(",", separator), encoding="utf-8"
+    )
+    read_csv = pd.read_csv
+    reads = []
+
+    def record_batch_size(path, **kwargs):
+        if path == source:
+            reads.append(kwargs.get("chunksize"))
+        return read_csv(path, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", record_batch_size)
+    assert main(["prepare-inputs", "--config", str(config), "--input-table", str(source)]) == 0
+    assert reads == [2]
+    report = json.loads(capsys.readouterr().out)
+    assert report["participants"] == 3
+    assert report["unused_columns"] == ["unused"]
+    assert report["feature_tables"]["t2"]["missing_features"] == ["lab"]
+    features = load_module_features(load_catalog(tmp_path / "catalog.yaml"))
+    assert features.participant_ids.tolist() == ["001", "NA", "1"]
+    np.testing.assert_allclose(features.matrices[("M1", "D1")], [[58, 0], [62, np.nan], [54, 1]])
+    assert np.isnan(features.matrices[("M2", "D1")]).all()
+
+
+@pytest.mark.parametrize("last_row", [" 001 ,62", "003,inf", "003,text"])
+def test_prepare_inputs_preserves_every_table_on_late_error(tmp_path: Path, last_row: str) -> None:
+    config = _config(tmp_path)
+    config.write_text("module_data:\n  catalog_path: catalog.yaml\n  batch_size: 2\n", encoding="utf-8")
+    source = tmp_path / "cohort.csv"
+    source.write_text(f"participant_id,age\n001,58\n002,59\n{last_row}\n", encoding="utf-8")
+    inputs = tmp_path / "inputs"
+    (inputs / "features").mkdir(parents=True)
+    originals = [inputs / name for name in ("participants.csv", "features/m1.csv", "features/m2.tsv")]
+    for path in originals:
+        path.write_text("original\n", encoding="utf-8")
+
+    with pytest.raises((ValueError, TypeError)):
+        main(["prepare-inputs", "--config", str(config), "--input-table", str(source)])
+
+    assert {path for path in inputs.rglob("*") if path.is_file()} == set(originals)
+    assert all(path.read_text(encoding="utf-8") == "original\n" for path in originals)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    ["", "001,True\n002,1\n", "001,0\n002,False\n", "001,True\n002,\n003,2\n"],
+)
+def test_prepare_inputs_rejects_empty_or_inconsistent_batches(tmp_path: Path, rows: str) -> None:
+    config = _config(tmp_path)
+    config.write_text("module_data:\n  catalog_path: catalog.yaml\n  batch_size: 1\n", encoding="utf-8")
+    source = tmp_path / "cohort.csv"
+    source.write_text("participant_id,age\n" + rows, encoding="utf-8")
+    with pytest.raises(ValueError):
+        main(["prepare-inputs", "--config", str(config), "--input-table", str(source)])
+    assert not (tmp_path / "inputs/participants.csv").exists()
+
+
+def test_prepare_inputs_handles_missing_boolean_batches_and_unused_columns(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.write_text("module_data:\n  catalog_path: catalog.yaml\n  batch_size: 2\n", encoding="utf-8")
+    source = tmp_path / "cohort.csv"
+    source.write_text(
+        "participant_id,age,sex,unused\n001,58,True,1\n002,59,,0\n003,60,,False\n004,61,,True\n005,62,False,2\n",
+        encoding="utf-8",
+    )
+    assert main(["prepare-inputs", "--config", str(config), "--input-table", str(source)]) == 0
+    features = load_module_features(load_catalog(tmp_path / "catalog.yaml"))
+    np.testing.assert_allclose(features.matrices[("M1", "D1")][:, 1], [1, np.nan, np.nan, np.nan, 0])
+
+
+def test_prepare_inputs_rejects_extra_fields_at_a_batch_boundary(tmp_path):
+    config = _config(tmp_path)
+    config.write_text("module_data:\n  catalog_path: catalog.yaml\n  batch_size: 2\n", encoding="utf-8")
+    source = tmp_path / "cohort.csv"
+    source.write_text('participant_id,age\n"p,1",58\n002,62\n003,59,12\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="fields"):
+        main(["prepare-inputs", "--config", str(config), "--input-table", str(source)])
+    assert not (tmp_path / "inputs/participants.csv").exists()

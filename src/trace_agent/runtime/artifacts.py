@@ -18,6 +18,7 @@ from trace_agent.consistency.validator import ConsistencyValidator
 from trace_agent.contracts.consistency import ConsistencyThresholds
 from trace_agent.contracts.scores import ModuleScoreBatch
 from trace_agent.contracts.task import TaskType
+from trace_agent.data.arrays import ScoreWindows
 from trace_agent.data.burden import BurdenProfile
 from trace_agent.integration.absolute_risk import CoxAbsoluteRiskMapper
 from trace_agent.integration.base import RiskIntegrator
@@ -44,10 +45,10 @@ def _required(mapping: Mapping[str, Any], key: str, *, section: str) -> Any:
     return mapping[key]
 
 
-def _load_array(path: str | Path, *, preferred_key: str) -> np.ndarray:
+def _load_array(path: str | Path, *, preferred_key: str, memory_map: bool = False) -> np.ndarray:
     resolved = Path(path)
     if resolved.suffix.lower() == ".npy":
-        return np.load(resolved, allow_pickle=False)
+        return np.load(resolved, allow_pickle=False, mmap_mode="r" if memory_map else None)
     if resolved.suffix.lower() == ".npz":
         with np.load(resolved, allow_pickle=False) as payload:
             if preferred_key in payload:
@@ -412,7 +413,7 @@ def _artifact_dimensions(
 def build_trace_agent(
     config: Mapping[str, Any],
     *,
-    batch: ModuleScoreBatch,
+    batch: ModuleScoreBatch | ScoreWindows,
     output_selection: EndpointSelection | None = None,
 ) -> TRACEAgent:
     task = TaskType.parse(config.get("task", batch.task))
@@ -603,9 +604,10 @@ def build_trace_agent(
         )
         contributions_path = consistency_values.get("contributions")
         if contributions_path:
-            contributions = _load_array(contributions_path, preferred_key="contributions").astype(
-                np.float32, copy=False
-            )
+            contributions = _load_array(contributions_path, preferred_key="contributions", memory_map=True)
+            if not isinstance(contributions, np.memmap):
+                # NPZ members are decompressed in memory. Retain them at scoring precision.
+                contributions = contributions.astype(np.float32, copy=False)
             expected_prefix = (
                 batch.n_participants,
                 len(batch.endpoints),
@@ -619,7 +621,7 @@ def build_trace_agent(
 
             def contribution_provider(participant_batch: ModuleScoreBatch, _planning: Any) -> np.ndarray:
                 index = int(participant_batch.metadata.get("source_participant_index", 0))
-                return contributions[index : index + 1]
+                return np.asarray(contributions[index : index + 1], dtype=np.float32)
 
     provenance = {
         "fusion_model": file_provenance(fusion_path),

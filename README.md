@@ -40,6 +40,8 @@ trace run --config configs/trained_models/prevalent-balanced.yaml
 
 For risk prediction, use `configs/trained_models/survival-balanced.yaml`. Replace `balanced` with `performance` or `cost` to choose another priority.
 
+TRACE loads one module model at a time. If memory is limited, [adjust the batch sizes](docs/user_guide/trained_models.md#reduce-memory-use) for input preparation and module prediction independently.
+
 By default, the supplied models assess **420 prevalent diseases** and predict risk for **634 endpoints** (625 incident diseases and 9 mortality endpoints). You can [choose which endpoints to report](docs/user_guide/trained_models.md#choose-which-endpoints-to-report) without changing how TRACE selects modules.
 
 Model files are distributed separately; a public download link is not yet available.

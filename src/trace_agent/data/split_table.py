@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import csv
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -80,24 +81,77 @@ def read_eid_table(
     path: str | Path, *, eid_column: str = "participant_id", label: str = "table"
 ) -> pd.DataFrame:
     """Preserve participant ID text, with a legacy column alias for the default name."""
+    return next(iter_eid_batches(path, eid_column=eid_column, label=label, batch_size=None))
+
+
+def _check_delimited_width(path: Path, separator: str) -> None:
+    # The pandas C parser can discard extra fields in the first row of a chunk.
+    # Check logical CSV records, including quoted separators and multiline values.
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle, delimiter=separator)
+        width = None
+        for row in reader:
+            if not row or (len(row) == 1 and not row[0].strip()):
+                continue
+            if width is None:
+                width = len(row)
+            elif len(row) > width:
+                raise ValueError(
+                    f"{path} line {reader.line_num} has {len(row)} fields, expected at most {width}"
+                )
+
+
+def iter_eid_batches(
+    path: str | Path,
+    *,
+    eid_column: str = "participant_id",
+    batch_size: int | None,
+    label: str = "table",
+    numeric_columns: Collection[str] = (),
+) -> Iterator[pd.DataFrame]:
+    """Read delimited tables in row batches, using the same ID rules for every batch."""
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
+
+    def align(frame: pd.DataFrame) -> pd.DataFrame:
+        if eid_column == "participant_id" and eid_column not in frame and "eid" in frame:
+            return frame.rename(columns={"eid": eid_column})
+        return frame
+
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv", ".tab"}:
+        separator = "," if suffix == ".csv" else "\t"
+        if batch_size is not None:
+            _check_delimited_width(path, separator)
         identifier_columns = (eid_column, "eid") if eid_column == "participant_id" else (eid_column,)
-        frame = pd.read_csv(
+        boolean_columns: dict[str, bool] = {}
+        with pd.read_csv(
             path,
-            sep="," if suffix == ".csv" else "\t",
+            sep=separator,
             converters={name: lambda value: value if value.strip() else None for name in identifier_columns},
-        )
+            iterator=True,
+            chunksize=batch_size,
+        ) as reader:
+            for frame in reader:
+                # Pandas infers each batch independently. A missing-only batch tells us
+                # nothing about the type. Other batches must agree on boolean encoding.
+                for name in numeric_columns:
+                    if name not in frame or name in identifier_columns:
+                        continue
+                    values = frame[name]
+                    if not values.count():
+                        continue
+                    boolean = pd.api.types.infer_dtype(values, skipna=True) == "boolean"
+                    if boolean_columns.setdefault(name, boolean) != boolean:
+                        raise ValueError(f"feature {name!r} mixes boolean and numeric values")
+                    if boolean:
+                        frame[name] = values.astype(float)
+                yield align(frame)
     elif suffix == ".parquet":
-        frame = pd.read_parquet(path)
+        yield align(pd.read_parquet(path))
     else:
         raise ValueError(f"unsupported {label} format {suffix!r}; expected .csv, .tsv, .tab, or .parquet")
-    if eid_column == "participant_id" and eid_column not in frame and "eid" in frame:
-        frame = frame.rename(columns={"eid": eid_column})
-    return frame
 
 
 def _normalize_eid(value: object, *, label: str) -> str:
